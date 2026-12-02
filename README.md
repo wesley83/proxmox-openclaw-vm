@@ -2,7 +2,7 @@
 
 **One command to create an Ubuntu VM on Proxmox VE with [OpenClaw](https://github.com/openclaw/openclaw) installed and ready to set up.**
 
-Created by **Wesley Faulkner** · Current release: [v1.6.0](https://github.com/wesley83/proxmox-openclaw-vm/releases/tag/v1.6.0) · [Changelog](CHANGELOG.md)
+Created by **Wesley Faulkner** · Current release: [v1.7.0](https://github.com/wesley83/proxmox-openclaw-vm/releases/tag/v1.7.0) · [Changelog](CHANGELOG.md)
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/wesley83/proxmox-openclaw-vm/main/openclaw-vm.sh)"
@@ -28,7 +28,7 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/wesley83/proxmox-opencla
 
 **Setup of your AI provider and chat apps is left to you, on purpose.** No API key or account login ever passes through the Proxmox host or its logs.
 
-Tested end to end on Proxmox VE 7. The `--runtime bun` option has not yet been tested on real hardware.
+Tested end to end on Proxmox VE 7, and checked against Proxmox VE 9.3 and OpenClaw 2026.12.1. ARM (arm64) hosts and the `--runtime bun` option have not yet been tested on real hardware.
 
 ---
 
@@ -36,13 +36,13 @@ Tested end to end on Proxmox VE 7. The `--runtime bun` option has not yet been t
 
 | You need | Details |
 |---|---|
-| Proxmox VE 7, 8 or 9 | Run the script on the node itself, as `root` |
+| Proxmox VE 7, 8 or 9 | Run the script on the node itself, as `root`. x86-64 nodes, or ARM (arm64) nodes on 9.2 and later |
 | Snippets enabled on a storage | One-time setting — [see below](#enable-snippets-once) |
 | An SSH key on the node | `/root/.ssh/id_ed25519.pub` or `id_rsa.pub`, or pass `--ssh-key` |
 | ~10 GB free on the VM storage | Setup uses about 5 GB. The script warns you before it starts if space is tight |
-| ~2 GB free in `/tmp` on the node | The Ubuntu image downloads here first. Set `TMPDIR=/other/path` to use somewhere else |
+| ~2 GB free in `/tmp` on the node | The Ubuntu image downloads here first and is deleted once it's imported. Set `TMPDIR=/other/path` to use somewhere else. If `/tmp` is a RAM disk (tmpfs), the script says so — `TMPDIR=/var/tmp` keeps the image on disk |
 | Free RAM for the VM | 8 GB by default |
-| Internet access | **Node:** `cloud-images.ubuntu.com`, `api.launchpad.net`. **VM:** Ubuntu's apt mirrors, `deb.nodesource.com`, the npm registry — plus `bun.sh` and `github.com` with `--runtime bun` |
+| Internet access | **Node:** `cloud-images.ubuntu.com`, `api.launchpad.net`. **VM:** Ubuntu's apt mirrors, `deb.nodesource.com`, the npm registry — plus `github.com` with `--runtime bun`, to download OpenClaw's Bun build |
 
 If a firewall blocks the VM from Ubuntu's apt mirrors, setup fails *and* the script can't report progress, because the guest agent is installed from apt.
 
@@ -125,17 +125,22 @@ The script prefers `local-lvm`, otherwise the first storage that can hold VM dis
 
 ### Node and Bun
 
-OpenClaw needs Node.js in every case, so the script always installs it — or reuses a working copy already on the image. `--runtime` only decides what runs the **gateway service**:
+The script always installs Node.js — or reuses a working copy already on the image — because it's OpenClaw's default and recommended runtime. `--runtime` only decides what runs the **gateway service**:
 
 | `--runtime` | Gateway runs on |
 |---|---|
-| `auto` (default) | Node — or Bun, if a working Bun is already on the image |
+| `auto` (default) | Node — or Bun, if a Bun that OpenClaw accepts is already on the image |
 | `node` | Node |
-| `bun` | Bun, installed to `/opt/bun` if needed |
+| `bun` | Bun. If no accepted Bun is already there, the script installs **OpenClaw's own build of Bun**, checking it against the checksums OpenClaw publishes |
 
-"Working" means the runtime passes a quick check of its built-in SQLite support — the same check OpenClaw's own installer uses. A fresh Ubuntu image has neither Node nor Bun, so there `auto` simply installs Node.
+How a runtime is checked:
 
-Node is the default because it's OpenClaw's recommended runtime; OpenClaw's docs note that Bun can hold database files open longer. When the gateway will run on Bun, the onboarding command the script prints includes `--daemon-runtime bun`.
+- **Node** must pass a quick test of its built-in SQLite support — the same test OpenClaw's installer uses.
+- **Bun** must pass that test *and* be accepted by OpenClaw itself. OpenClaw only accepts its own Bun build or the newest stable Bun release, so an older Bun already on the image is skipped.
+
+A fresh Ubuntu image has neither Node nor Bun, so there `auto` simply installs Node.
+
+Node is the default because it's OpenClaw's recommended runtime. When the gateway will run on Bun, the summary prints onboarding with `--skip-daemon`, followed by a second command that installs the gateway service on that exact Bun.
 
 ---
 
@@ -167,7 +172,7 @@ You'll need this for step 4. (Or re-run the script with `--ssh-key` pointing at 
 openclaw onboard --install-daemon --gateway-token "$(cat ~/.openclaw/gateway-token)"
 ```
 
-If the summary shows `gateway=bun`, copy the command from the summary instead — it adds `--daemon-runtime bun`.
+If the gateway will run on Bun, copy the commands from the script's summary instead. Onboarding gets `--skip-daemon`, and a second command installs the gateway service on the exact Bun the script chose. Run them in that order: if onboarding installs the service itself, the gateway starts at once and the second command can fail while the gateway is still setting up its database.
 
 The wizard walks you through:
 
@@ -214,9 +219,9 @@ openclaw gateway restart
 
 ### 4. Open the Control UI
 
-**`http://<vm-ip>:18789` will not work, even with the correct token.** The Control UI needs a secure browser connection — HTTPS or `localhost` — so a plain-HTTP IP address is always refused. It looks like this:
+**`http://<vm-ip>:18789` will not work, even with the correct token.** The Control UI needs a secure browser connection — HTTPS or `localhost` — so a plain-HTTP IP address is always refused. The page says:
 
-![OpenClaw Control UI showing "Could not connect" when opened over plain HTTP at a LAN IP address, even with a correct token](img/control-ui-wrong-way.png)
+> This browser could not create its device key. Open this Gateway over HTTPS or localhost.
 
 Pick one of these instead:
 
@@ -372,11 +377,11 @@ Choose a storage that can hold VM disks:
 bash openclaw-vm.sh --storage local-zfs
 ```
 
-### The Control UI says "Could not connect"
+### The Control UI won't connect
 
-If you're opening `http://<vm-ip>:18789`, that's the cause — use an option from [step 4](#4-open-the-control-ui). You can confirm by clicking **Raw error**: it says `control ui requires device identity (use HTTPS or localhost secure context)`.
+If it says *"This browser could not create its device key"* or *"device identity required (use HTTPS or localhost)"*, you're opening it over plain HTTP — use an option from [step 4](#4-open-the-control-ui).
 
-If you're already using a step 4 option, watch the gateway log while you click **Connect**:
+If you're already using a step 4 option, watch the gateway log while you connect:
 
 ```bash
 tail -f /tmp/openclaw-$(id -u)/openclaw-$(date +%F).log
@@ -408,6 +413,10 @@ qm guest exec <VMID> -- tail -n 50 /var/log/openclaw-provision.log
 ```
 
 If the message says a runtime failed OpenClaw's capability check, re-run with a different `--node` version, or with `--runtime node`.
+
+### "SECURITY WARNING: Node.js … is below the recommended security patch level"
+
+OpenClaw warns when Node is older than the release that fixes the October 2026 eMudhra certificate problem (24.22.1 on Node 24, or 26.12.1). A fresh VM gets a current Node, so you'd only see this if the script reused an older Node already on the image — the summary tells you when that happened. Upgrade Node, then run `openclaw gateway restart`.
 
 ### The gateway doesn't start after a reboot
 
@@ -467,11 +476,11 @@ If setup fails before OpenClaw installation starts, the script deletes the half-
 | Login | The node's SSH key, plus a one-time console password |
 | Hostname | `openclaw-<VMID>` |
 | Network | DHCP on `vmbr0` (or the first bridge found) |
-| CPU / machine | `host` / `q35` |
+| CPU / machine | `host` / `q35` on x86. On ARM: `host` / `virt`, booting through UEFI |
 | Starts with the node | Yes |
 | Guest agent | Installed and running |
 | Node.js | 24 (LTS) from NodeSource, or a working Node already on the image |
-| Gateway runtime | Node, unless `--runtime` selects Bun |
+| Gateway runtime | Node, unless `--runtime` selects Bun. OpenClaw's Bun build is installed to `/opt/openclaw-bun` and linked as `/usr/local/bin/bun` |
 | OpenClaw | Installed globally with npm |
 | Gateway port | `18789`, on localhost only |
 
@@ -483,7 +492,7 @@ A 2 GB swap file is added because Ubuntu cloud images have none, which would oth
 
 ### Known limitations
 
-- **amd64 only.** For ARM, change `-server-cloudimg-amd64.img` to `-arm64.img` in the script.
+- **ARM (arm64) support is untested.** It follows the Proxmox VE 9.3 documentation (arm64 Ubuntu image, UEFI boot, `virt` machine), but hasn't been run on real ARM hardware yet. Other architectures are refused before anything is downloaded.
 - **No live migration** between hosts with different CPUs, because the VM uses `--cpu host`. Change it with `qm set <VMID> --cpu kvm64`.
 - **Latest-LTS detection can pick a release too early** — before its cloud image exists — which fails with a download error. Pin a release with `--ubuntu <codename>`.
 - **Runtime detection only checks the usual places:** `PATH`, plus `~/.bun/bin` for Bun. A Node installed with nvm, fnm or Volta isn't found.
@@ -498,7 +507,9 @@ For anyone changing the script — these look odd but matter:
 - **`--openclaw-version` and `--runtime` are strictly validated**, because both end up inside cloud-init's `runcmd`.
 - **The imported disk's ID is read back from `qm config`**, not guessed — its name varies by storage type and can collide with leftover disks.
 - **Runtimes are checked by what they can do, not by version number.** OpenClaw's Node requirements change between releases, so the script tests the runtime's SQLite support directly, before the large OpenClaw download.
-- **Bun only runs the gateway; OpenClaw still needs Node.** Bun installs to `/opt/bun` and is linked into `/usr/local/bin`, one of the places OpenClaw looks for it.
+- **A Bun is only used if OpenClaw itself accepts it.** OpenClaw's rule for which Bun it accepts changes between releases, so the script asks the installed OpenClaw (with `openclaw config file`, which has no side effects) instead of copying a version number.
+- **OpenClaw's Bun build is installed exactly the way OpenClaw's own installer does it**: the expected checksums come from inside the OpenClaw package just installed, and the archive and the binary are both checked before anything runs. The summary then pins the gateway to that exact Bun, so a different Bun elsewhere on the system can't be picked up.
+- **On ARM, the cloud-init drive is `scsi1`, not `ide2`.** ARM's `virt` machine has no IDE controller, so a VM with an `ide2` drive would not start. x86 keeps `ide2`, the layout that was tested.
 - **`cmake` and other build tools are preinstalled** so native modules can still build if no prebuilt binary matches.
 - **Lingering** keeps the gateway running with nobody logged in.
 - **Traps on exit** make every failure leave a status file and a meaningful exit code.

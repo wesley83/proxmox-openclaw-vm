@@ -5,6 +5,156 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Version numbers track `SCRIPT_VERSION` in `openclaw-vm.sh`.
 
+## [1.7.0] - 2026-12-02
+
+Brings the script up to date with OpenClaw 2026.12.1 (from 2026.9.4, about 36
+releases) and Proxmox VE 9.3.1. Most of what the script relies on was
+unchanged; the Bun support, a few messages, and ARM hosts were not.
+
+### Added
+
+- **ARM (arm64) Proxmox hosts.** Proxmox VE 9.2 added official arm64 support,
+  and the script used to download the amd64 image unconditionally. It now
+  checks the host's architecture before anything is downloaded and, on arm64,
+  creates the VM the way the PVE 9.3 docs and the qemu-server source require:
+  the arm64 Ubuntu image; no `--machine q35` (an x86 chipset — qm's default for
+  arm64 is `virt`); `--bios ovmf` with an EFI vars disk (SeaBIOS is x86-only);
+  and the cloud-init drive on `scsi1`, because `virt` has no IDE controller and
+  a VM with `ide2` would not start. x86 hosts get exactly the same VM as before.
+  Other architectures are refused with a clear message.
+
+### Changed
+
+- **`--runtime bun` now installs OpenClaw's own build of Bun** instead of stock
+  Bun from bun.sh. OpenClaw 2026.12.1 accepts only its pinned Bun fork or the
+  newest stable Bun, and rejects older stock Bun outright. A stock install
+  would therefore stop working at the next Bun release, and per OpenClaw's docs
+  only the fork carries the full fix for the October 2026 eMudhra certificate
+  incident. The fork is installed the way OpenClaw's own installer does it: the
+  pin is read from the OpenClaw package just installed, the archive and the
+  extracted binary are both checked against its SHA-256 values before anything
+  runs, and only the pinned entry is extracted. It goes to `/opt/openclaw-bun`
+  and is linked as `/usr/local/bin/bun`.
+- **The Bun onboarding instructions now pin the gateway to the exact Bun
+  chosen**, with `openclaw gateway install --runtime bun --runtime-path <bun>
+  --force` (the command OpenClaw's docs recommend), so a different Bun elsewhere
+  on the system can't be picked. Onboarding now runs with `--skip-daemon` so
+  that this command is what creates the service. Found in live testing: with
+  `--install-daemon`, onboarding starts the gateway immediately, the gateway
+  locks its database for first-start maintenance, and the pinning command run
+  right after it fails ("undergoing offline maintenance").
+- **The downloaded image is deleted as soon as it is imported**, instead of
+  when the script exits. The script still has the whole guest setup wait ahead
+  of it at that point, and on a node whose `/tmp` is a RAM-backed tmpfs (an
+  option on Debian 13, which PVE 9 is based on) the ~700 MB image would have
+  stayed in host memory next to the running VM.
+- **A tmpfs `/tmp` is now detected** and reported before the download, with
+  `TMPDIR=/var/tmp` (disk-backed on Debian) as the alternative.
+- The log now records the Proxmox version and host architecture, for bug
+  reports.
+- The guest status line records the chosen Bun path (`bun=`) and OpenClaw's
+  Node security warning (`nodesec=warn`). Both are parsed on the host by strict
+  pattern match only; an injection attempt in the path falls back to the
+  default.
+
+### Fixed
+
+- **An older Bun already on the image could be chosen and then fail.** Under
+  `--runtime auto`, a Bun passed the SQLite capability probe and was used for
+  the gateway — but OpenClaw 2026.12.1 then refuses stock Bun older than 1.4.4
+  ("openclaw requires Bun 1.4.4 or newer"). Verified with stock Bun 1.4.2: it
+  passes the probe, and OpenClaw rejects it. Every Bun is now also checked by
+  asking the installed OpenClaw, using `openclaw config file`: a real command
+  (unlike `--version`, which OpenClaw exempts from its runtime checks), with no
+  side effects, exiting 0 or 1. That reads OpenClaw's live rule instead of
+  copying a version number.
+- **OpenClaw's new Node security warning was ignored.** 2026.12.1 warns when
+  Node is below 24.22.1 / 26.12.1 (the eMudhra incident). A fresh VM gets a
+  current Node from NodeSource and never triggers it, but a reused older Node
+  could. It is now printed in the provision log and shown in the summary.
+- **The README quoted error text that no longer exists.** The Control UI's
+  "Could not connect" screen and "Raw error" control are gone; on plain HTTP it
+  now says "This browser could not create its device key. Open this Gateway
+  over HTTPS or localhost." The README quotes the current text, and the outdated
+  screenshot was removed. The underlying rule is unchanged — confirmed in the
+  gateway's own code.
+- Stale comments: the Node 26 note (26 became LTS in October 2026; OpenClaw's
+  installer still provisions 24 on Linux, so the default stays 24), and the
+  NodeSource majors note (NodeSource now publishes `setup_27.x`, but Node 27 is
+  pre-release and deliberately not offered).
+
+### Verified unchanged in 2026.12.1
+
+- `engines.node` (`>=24.16.0 <25 || >=26.1.0`), the `openclaw --version` output
+  format, and the "unsupported Node" diagnostic the post-install check uses.
+- Every command and flag the script and README use, including
+  `onboard --install-daemon --gateway-token --daemon-runtime --skip-ui`,
+  `gateway status --require-rpc`, `gateway auth-token --show`,
+  `dashboard --no-open`, `doctor --lint`, and `models auth login`.
+- `--gateway-token` is honored (token stored verbatim, `mode: token`,
+  `bind: loopback`), and the unit is still `openclaw-gateway.service`.
+- The upstream build-tool set (`build-essential python3 make g++ cmake`).
+- **Live:** onboarding installed the service, the gateway started on
+  localhost only, and `gateway status --require-rpc` exited 0 — run on a
+  systemd user session and fully cleaned up afterwards.
+
+### Verified unchanged in Proxmox VE 9.3.1
+
+Checked against the PVE 9.0–9.3 release notes and known issues, the qemu-server
+source, and the qm chapter of the PVE 9.3 docs:
+
+- `qm importdisk` is still a registered alias of `qm disk import`, so the
+  command works on PVE 7, 8 and 9 alike.
+- `qm create` options, `--cicustom` snippets, `--agent enabled=1`,
+  `pvesh get /cluster/nextid`, and the `pvesm status` columns the storage
+  checks parse.
+- Behavior to know about, with no change needed: since PVE 9.0 a VirtIO NIC
+  with no MTU set inherits the bridge's MTU (it used to be 1500), and PVE 9.3's
+  new "unique" next-free-ID setting only changes which VMID is suggested. The
+  script runs as root, so 9.3's tighter permission checks on cloud-init options
+  don't affect it.
+
+### Not adopted
+
+- **Bun-only installs.** OpenClaw can now run without Node, via a Bun launcher.
+  This script still installs Node: it is OpenClaw's default and recommended
+  runtime, and it is what installs OpenClaw here.
+- **The `standalone` daemon runtime.** It is a build-from-source packaging mode,
+  not something an npm-based provisioner can use.
+
+### Tested
+
+- 16-scenario run of the shipped guest code in a Node-free sandbox. The Bun
+  admission scenarios ran against the **real OpenClaw 2026.12.1 package**;
+  scenarios that needed a Bun OpenClaw accepts used a small stand-in package.
+  The fork download was simulated with a locally built archive and pin, so the
+  checksum checks ran for real, including tampered-archive and
+  tampered-binary cases (both stop before anything runs). 16/16 pass.
+- The summary renders correctly, within 80 columns, for every status and
+  runtime combination.
+- Host side, with stubbed `qm`/`pvesh`/`pvesm`: the real script run as an x86
+  host, an arm64 host and an unsupported one. x86 produces exactly the previous
+  `qm` calls; arm64 produces the arm64 image URL, `--bios ovmf --efidisk0`, no
+  `--machine`, and `--scsi1 <storage>:cloudinit`; the unsupported host stops
+  before downloading. The staged image is gone right after the import in both
+  runs, and the tmpfs notice fires on a real tmpfs `/tmp`.
+- shellcheck v0.10.0 re-run after all changes: still only the 34 SC2317
+  trap-function notes.
+- **Live, with the real OpenClaw Bun fork** (OpenClaw 2026.12.1, fork tag
+  `openclaw-v1.4.4-20261026-191755ec11-webkit-b82bc917e9`): the shipped guest
+  code, unmodified and at its real paths, downloaded the fork, matched both
+  checksums against the pin, passed the capability probe and OpenClaw's own
+  admission check, and installed `/opt/openclaw-bun/bin/bun` linked as
+  `/usr/local/bin/bun`. Then, as a lingering non-root user, the summary's exact
+  Bun commands: onboarding, the pinned `gateway install`, `systemctl --user
+  enable --now`, and `gateway status --require-rpc` (exit 0). The service's
+  `ExecStart` is `/usr/local/bin/bun`, the running process is the fork binary,
+  the gateway listens on localhost only, and the pre-generated token is the one
+  in use. Onboarding was run non-interactively; the user and all files were
+  removed afterwards.
+- **Not tested:** an arm64 host, the interactive onboarding wizard with
+  `--skip-daemon`, and any of this on Proxmox hardware.
+
 ## [1.6.0] - 2026-09-16
 
 Runtime detection, and an opt-in Bun-hosted gateway. Building it overturned
@@ -851,6 +1001,7 @@ Scaffolding (storage/snippet detection, cleanup trap, tee logging) is
 derived from `proxmox-bun-vm`, adapted with several defect fixes documented
 in the initial commit.
 
+[1.7.0]: https://github.com/wesley83/proxmox-openclaw-vm/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/wesley83/proxmox-openclaw-vm/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/wesley83/proxmox-openclaw-vm/compare/v1.4.6...v1.5.0
 [1.4.6]: https://github.com/wesley83/proxmox-openclaw-vm/compare/v1.4.5...v1.4.6

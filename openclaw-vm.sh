@@ -16,7 +16,7 @@
 # Every defensive construct carried over from that script is load-bearing —
 # see its git history before "simplifying" any of it.
 #
-# Version: v1.6.0
+# Version: v1.7.0
 # -----------------------------------------------------------------------------
 set -euo pipefail
 
@@ -46,7 +46,7 @@ DEBUG() { [[ "$DEBUG" -eq 1 ]] || return 0; echo "${CYAN}[DEBUG]${RESET} $*"; }
 ############################################
 # Banner
 ############################################
-SCRIPT_VERSION="v1.6.0"
+SCRIPT_VERSION="v1.7.0"
 REPO_URL="https://github.com/openclaw/openclaw"
 
 # %s form rather than putting variables in the format string: harmless today
@@ -102,11 +102,11 @@ VM_USER="openclaw"
 # NODE_LINUX_DEFAULT_MAJOR=24 with this rationale: "Linux package repositories
 # can publish builds ahead of the Node release line. Provision the supported
 # LTS line there so a fresh install never receives a prerelease runtime."
-# Node 26 is the Current line, not LTS until October 2026, and NodeSource
-# always installs the newest patch of whatever major you ask for -- so a
-# default of 26 can hand a fresh VM a prerelease runtime. 26 remains available
-# via --node 26; upstream still recommends it generally, just not as the
-# default for an unattended Linux provision.
+# Still 24 as of OpenClaw 2026.12.1 (NODE_LINUX_DEFAULT_MAJOR=24 in its
+# installer), even though Node 26 became LTS in October 2026. NodeSource
+# installs the newest patch of the chosen major, which also clears OpenClaw's
+# recommended security patch level (24.22.1+ / 26.12.1+). Node 26 remains
+# available via --node 26.
 NODE_MAJOR=24             # matches OpenClaw installer's Linux default
 OPENCLAW_VERSION="latest" # npm version or dist-tag; pin with --openclaw-version
 RUNTIME_POLICY="auto"     # auto|node|bun -- see --runtime in the help text
@@ -118,9 +118,11 @@ _UBUNTU_USER_SET=0        # Set to 1 if --ubuntu is passed on the command line
 _NODE_USER_SET=0          # Set to 1 if --node is passed: an explicit major is
                           # never swapped for a different Node already on the image
 
-# NodeSource publishes setup_<major>.x for these majors only (verified
-# 2026-07-28: 22/24/25/26 return 200, 27 returns 404). Picking anything else
-# 404s at download time, which is a loud failure by design.
+# Majors this script will install. NodeSource also publishes setup_27.x, but
+# Node 27 is pre-release (alpha as of 2026-12) and deliberately not offered.
+# 22 and 25 stay accepted for older --openclaw-version pins only: current
+# OpenClaw requires 24.16+ or 26.1+, and the capability probe plus the
+# post-install check fail loudly if a combination does not work.
 SUPPORTED_NODE_MAJORS="22 24 25 26"
 
 ############################################
@@ -180,11 +182,11 @@ Options:
                           reproducible builds. Not checked against the registry
                           — a typo only fails once the VM is up
   --runtime <r>           auto, node or bun (default ${RUNTIME_POLICY}). Node is always
-                          installed or reused: OpenClaw cannot run without it.
-                          auto reuses a usable Node already on the image and
-                          hosts the gateway on Bun only if a usable Bun was
-                          already there. bun installs Bun and hosts the gateway
-                          on it. node never uses Bun
+                          installed or reused. auto reuses a usable Node already
+                          on the image and runs the gateway on Bun only if a Bun
+                          that OpenClaw accepts was already there. bun runs the
+                          gateway on OpenClaw's pinned Bun fork (verified by
+                          checksum). node never uses Bun
   --user <name>           VM username (default: ${VM_USER}; lowercase, must
                           start with letter or _ and be <= 32 chars)
   --storage <id>          Proxmox storage for the VM disk (default: local-lvm
@@ -358,6 +360,13 @@ if [[ "$TMP_AVAIL_KB" =~ ^[0-9]+$ ]] && (( TMP_AVAIL_KB > 0 )); then
     WARN "the error looks like a network failure, not a full disk."
     WARN "Free space, or re-run with TMPDIR=/path/to/roomier."
   fi
+  # Debian 13 (PVE 9) supports a RAM-backed tmpfs /tmp, sized from host RAM.
+  # The image is deleted right after import, but until then it is held in
+  # memory. /var/tmp is disk-backed on Debian, so it is the easy alternative.
+  if [[ "$(stat -f -c %T "$IMG_STAGE_DIR" 2>/dev/null || true)" == "tmpfs" ]]; then
+    INFO "${IMG_STAGE_DIR} is a RAM-backed tmpfs; the image (~700 MB) is held in host"
+    INFO "memory until it is imported. To stage it on disk: TMPDIR=/var/tmp"
+  fi
 else
   DEBUG "Could not read free space for ${IMG_STAGE_DIR}; skipping the advisory."
 fi
@@ -376,6 +385,27 @@ for cmd in qm pvesh pvesm awk curl ip qemu-img; do
     exit 1
   fi
 done
+
+# Host architecture. PVE 9.2 added arm64 hosts, and an arm64 VM differs from
+# an x86 one in four ways this script cares about (checked against the
+# qemu-server source and the qm chapter of the PVE 9.3 docs):
+#   - the guest image must be the arm64 build;
+#   - q35 is an x86 chipset; arm64 guests use the 'virt' machine (qm's default);
+#   - SeaBIOS is x86-only; arm64 guests boot through UEFI (OVMF/AAVMF), which
+#     wants an EFI vars disk or it boots from a throwaway one each start;
+#   - 'virt' has no IDE controller, so the cloud-init drive cannot go on ide2
+#     (qm would emit bus=ide.N and QEMU would refuse to start the VM).
+# x86 keeps exactly the layout that has been tested on real hardware.
+HOST_ARCH="$(uname -m 2>/dev/null || true)"
+case "$HOST_ARCH" in
+  x86_64|amd64) HOST_ARCH="x86_64"; IMG_ARCH="amd64"; CI_DRIVE="ide2" ;;
+  aarch64|arm64) HOST_ARCH="aarch64"; IMG_ARCH="arm64"; CI_DRIVE="scsi1" ;;
+  *)
+    ERROR "Unsupported host architecture '${HOST_ARCH:-unknown}'."
+    ERROR "Proxmox VE runs on x86_64 and (since 9.2) arm64; this script supports both."
+    exit 1
+    ;;
+esac
 
 ############################################
 # VM ID and log setup
@@ -399,6 +429,11 @@ TEE_PID=$!
 
 INFO "Log file: $LOG_FILE"
 INFO "Script version: $SCRIPT_VERSION"
+# One line of context for bug reports. pveversion (no -v) prints a single
+# line; '|| true' inside the substitution so a missing or failing pveversion
+# cannot abort the script under set -e.
+PVE_VERSION_LINE="$(pveversion 2>/dev/null || true)"
+INFO "Proxmox: ${PVE_VERSION_LINE:-unknown} (${HOST_ARCH})"
 INFO "Using VMID: $VM_ID"
 INFO "VM Name: $VM_NAME"
 INFO "Ubuntu codename: $UBUNTU_CODENAME"
@@ -840,7 +875,7 @@ fi
 ############################################
 # Download Ubuntu cloud image
 ############################################
-IMG_URL="https://cloud-images.ubuntu.com/${UBUNTU_CODENAME}/current/${UBUNTU_CODENAME}-server-cloudimg-amd64.img"
+IMG_URL="https://cloud-images.ubuntu.com/${UBUNTU_CODENAME}/current/${UBUNTU_CODENAME}-server-cloudimg-${IMG_ARCH}.img"
 # Honors TMPDIR so the ~700 MB image can be staged somewhere roomier than / on
 # nodes where / is a small LV. Defaults to /tmp, which is the old behavior.
 IMG_FILE="$(mktemp "${TMPDIR:-/tmp}/ubuntu-cloudimg-XXXXXX.img")"
@@ -898,12 +933,22 @@ fi
 ############################################
 INFO "Creating VM ${VM_ID}..."
 
+# Architecture-specific options; see the HOST_ARCH block for why. --cpu host
+# is valid on both (the PVE docs recommend it on supported arm64 hardware).
+# The EFI disk lands on the same storage before the import, which is fine:
+# the imported disk's volid is read back from unused0 below, never guessed.
+if [[ "$HOST_ARCH" == "aarch64" ]]; then
+  ARCH_OPTS=(--bios ovmf --efidisk0 "${STORAGE}:1")
+else
+  ARCH_OPTS=(--machine q35)
+fi
+
 qm create "$VM_ID" \
   --name "$VM_NAME" \
   --memory "$MEMORY_MB" \
   --cores "$CORES" \
   --cpu host \
-  --machine q35 \
+  "${ARCH_OPTS[@]}" \
   --agent enabled=1,fstrim_cloned_disks=1 \
   --net0 "virtio,bridge=${BRIDGE}" \
   --scsihw virtio-scsi-single \
@@ -919,7 +964,8 @@ OK "VM created."
 ############################################
 INFO "Importing disk into ${STORAGE}..."
 
-# qm importdisk, NOT qm disk import — the latter is PVE 8+ only.
+# qm importdisk, NOT qm disk import — the latter is PVE 8+ only. importdisk is
+# still a registered alias in the PVE 9.3 qemu-server CLI.
 # Guarded so this exits 1 per the documented contract: unguarded, qm's own
 # status propagates (a full thin pool exits 5), which scripted callers that
 # branch on 0/1/2 would misread.
@@ -933,6 +979,13 @@ qm importdisk "$VM_ID" "$IMG_FILE" "$STORAGE" || {
   ERROR "Then free space, or re-run with --storage <id> pointing at another one."
   exit 1
 }
+
+# The staged image is no longer needed. Remove it now rather than at exit: the
+# script still has the whole guest provisioning wait ahead, and where /tmp is
+# a RAM-backed tmpfs (PVE 9 / Debian 13 can be set up that way) the ~700 MB
+# would sit in host memory next to the running VM until then.
+rm -f "$IMG_FILE" || true
+IMG_FILE=""
 
 # Read the actual volid back instead of reconstructing it. On file-based
 # storages (dir/NFS/CIFS) importdisk produces '<storage>:<vmid>/vm-<vmid>-disk-0.raw'
@@ -958,7 +1011,8 @@ qm resize "$VM_ID" scsi0 "$DISK_SIZE"
 ############################################
 INFO "Configuring cloud-init..."
 
-qm set "$VM_ID" --ide2 "${STORAGE}:cloudinit"
+# ide2 on x86 (unchanged, tested), scsi1 on arm64 where 'virt' has no IDE bus.
+qm set "$VM_ID" "--${CI_DRIVE}" "${STORAGE}:cloudinit"
 qm set "$VM_ID" --ipconfig0 "ip=dhcp"
 # --ciuser and --sshkey intentionally omitted: --cicustom user=... below
 # provides a full user-data file that REPLACES Proxmox's generated one.
@@ -1118,8 +1172,8 @@ write_files:
 
       # ---- Runtime capability probe ------------------------------------------
       # The single test for "can OpenClaw use this runtime", run against every
-      # candidate: an existing Node, the Node we install, an existing Bun, the
-      # Bun we install. It tests behaviour, not version numbers -- OpenClaw
+      # candidate runtime: an existing Node, the Node we install, an existing
+      # Bun, the Bun fork we install. It tests behaviour, not version numbers -- OpenClaw
       # moved its own floor twice inside patch releases (2026.9.2 -> .3 -> .4),
       # so any number hardcoded here goes stale, and floors also conflict with
       # --openclaw-version, where an older pin supports older majors.
@@ -1129,8 +1183,9 @@ write_files:
       # WAL-reset-safe, and round-trip embedded NUL bytes through TEXT, BLOB
       # and JSON columns -- the failure runtimes are actually rejected for
       # (nodejs/node#61954 truncates TEXT at the first NUL). Verified to
-      # discriminate: Node 24.19 and Bun 1.4.2 pass, Node 22.23.2 fails with
-      # the exact upstream diagnostic.
+      # discriminate: Node 24.19 passes, Node 22.23.2 fails with the exact
+      # upstream diagnostic. It covers SQLite capability only -- for Bun,
+      # OpenClaw also applies its own version rule, checked after install.
       #
       # Only double quotes inside, so it survives this single-quoted
       # assignment within the quoted heredoc. The NUL bytes are built with
@@ -1184,16 +1239,14 @@ write_files:
         "$1" --no-warnings -e "$RUNTIME_PROBE_JS"
       }
 
-      # ---- Node: required in every mode --------------------------------------
-      # Node is installed or reused even under --runtime bun. Verified against
-      # OpenClaw 2026.9.4 on a machine with no Node at all: Bun cannot replace
-      # it. `bun add -g --trust openclaw` fails in OpenClaw's own preinstall,
-      # which scans PATH for a real node and fails closed ("a Bun-backed
-      # candidate ... cannot satisfy the package's Node engine contract").
-      # Without --trust the install succeeds but leaves a
-      # .openclaw-lifecycle-pending marker, and the launcher replays that same
-      # check on first run -- so `bun openclaw.mjs` and `bun run --bun
-      # openclaw` fail too. Bun can host the gateway; it cannot replace Node.
+      # ---- Node: installed in every mode -------------------------------------
+      # Node is installed or reused even under --runtime bun. OpenClaw itself
+      # no longer strictly needs it (2026.12.1 supports Bun-only installs via
+      # OPENCLAW_PACKAGE_BUN_LAUNCHER and a shell launcher), but this script
+      # keeps Node on purpose: it is OpenClaw's default and recommended
+      # runtime, the `openclaw` command keeps its Node shebang, and it is what
+      # installs OpenClaw here -- including the Bun fork pin read below. Under
+      # --runtime bun, Bun runs the gateway service.
       NODE_SOURCE=""
       EXISTING_NODE="$(command -v node 2>/dev/null || true)"
       if [ -n "$EXISTING_NODE" ]; then
@@ -1237,16 +1290,16 @@ write_files:
       probe_runtime "$NODE_BIN" \
         || fail "Node ${NODE_VER} at ${NODE_BIN} failed OpenClaw's runtime capability probe (see the diagnostic above). Pick a different --node major; if ${NODE_BIN} is not /usr/bin/node, it is shadowing the NodeSource install."
 
-      # ---- Gateway runtime: node or bun --------------------------------------
-      # auto: Bun only if a usable one was ALREADY present -- "use what is
-      #       there" -- so a fresh cloud image (which ships no JS runtime at
-      #       all; checked against the resolute and noble manifests) stays on
-      #       Node, OpenClaw's primary and recommended runtime.
-      # bun:  install Bun if needed and host the gateway on it.
-      # node: never use Bun.
-      GATEWAY_RUNTIME="node"
+      # ---- Bun: detect only, decide after OpenClaw is installed -----------------
+      # A Bun can run the gateway only if OpenClaw itself admits it, and that
+      # rule lives in OpenClaw, not here: as of 2026.12.1 it accepts only the
+      # latest stable Bun or its own pinned Bun fork, and rejects older stock
+      # Bun even when the SQLite probe passes (verified: stock Bun 1.4.2 passes
+      # the probe, then OpenClaw refuses it with "requires Bun 1.4.4 or newer").
+      # So this block only finds a candidate. The decision waits until the
+      # installed OpenClaw can be asked -- see "Gateway runtime" below.
+      EXISTING_BUN=""
       if [ "$RUNTIME_POLICY" != "node" ]; then
-        BUN_BIN=""
         EXISTING_BUN="$(command -v bun 2>/dev/null || true)"
         # `|| true`: getent exits 2 for an unknown user, and under pipefail a
         # failing pipeline in an assignment aborts the whole script via set -e.
@@ -1256,46 +1309,13 @@ write_files:
         fi
         if [ -n "$EXISTING_BUN" ]; then
           if probe_runtime "$EXISTING_BUN"; then
-            BUN_BIN="$EXISTING_BUN"
-            echo "[*] Found Bun $("$BUN_BIN" --version 2>/dev/null) at ${BUN_BIN}; it passes the capability probe."
+            echo "[*] Found Bun $("$EXISTING_BUN" --version 2>/dev/null) at ${EXISTING_BUN}; it passes the capability probe."
           else
             echo "[*] Found Bun at ${EXISTING_BUN}, but it fails the capability probe (above)."
+            EXISTING_BUN=""
           fi
-        fi
-
-        if [ "$RUNTIME_POLICY" = "bun" ] && [ -z "$BUN_BIN" ]; then
-          # Refuse rather than install a second Bun beside a broken one:
-          # OpenClaw checks ~/.bun/bin/bun before PATH, so it could keep
-          # choosing the broken copy.
-          if [ -n "$EXISTING_BUN" ]; then
-            fail "Bun at ${EXISTING_BUN} fails OpenClaw's runtime capability probe (see above). Upgrade it (bun upgrade) or remove it and re-run, or re-run with --runtime node."
-          fi
-          # Its own prefix, linked into /usr/local/bin. The installer runs
-          # `unzip -o` and `rm -r` inside $BUN_INSTALL/bin, so pointing it at
-          # /usr/local would operate inside a shared directory. And
-          # /usr/local/bin/bun is one of the fixed paths OpenClaw checks when
-          # installing a Bun-hosted gateway, so it is found from any shell or
-          # service context -- which matters, because under cloud-init the
-          # installer does NOT add Bun to anyone's PATH; it only prints advice.
-          echo "[*] Installing Bun to /opt/bun..."
-          curl -fsSL -o /tmp/bun-install.sh https://bun.sh/install \
-            || fail "could not download the Bun installer"
-          BUN_INSTALL=/opt/bun bash /tmp/bun-install.sh >/tmp/bun-install.log 2>&1 \
-            || { cat /tmp/bun-install.log; fail "Bun installer failed (output above)"; }
-          rm -f /tmp/bun-install.sh /tmp/bun-install.log
-          ln -sfn /opt/bun/bin/bun /usr/local/bin/bun \
-            || fail "could not link /usr/local/bin/bun"
-          BUN_BIN=/usr/local/bin/bun
-          probe_runtime "$BUN_BIN" \
-            || fail "Bun $("$BUN_BIN" --version 2>/dev/null) failed OpenClaw's runtime capability probe (see the diagnostic above); OpenClaw needs Bun 1.4+ with WAL-reset-safe node:sqlite. Re-run with --runtime node."
-          echo "[*] Bun installed: $("$BUN_BIN" --version) (${BUN_BIN} -> /opt/bun/bin/bun)"
-        fi
-
-        if [ -n "$BUN_BIN" ]; then
-          GATEWAY_RUNTIME="bun"
         fi
       fi
-      echo "[*] Gateway runtime: ${GATEWAY_RUNTIME} (policy: ${RUNTIME_POLICY})"
 
       echo "[*] Installing OpenClaw (${OPENCLAW_VERSION})..."
       npm install -g "openclaw@${OPENCLAW_VERSION}" \
@@ -1366,6 +1386,121 @@ write_files:
       fi
       echo "[*] OpenClaw installed: ${OPENCLAW_VER}"
 
+      # OpenClaw 2026.12.1+ warns (on stderr, even for --version) when Node is
+      # below its recommended security patch level -- the October 2026 eMudhra
+      # compromised-key incident. It is a warning upstream, not an admission
+      # failure, so it is surfaced here and in the host summary rather than
+      # failing the run. A fresh NodeSource install gets the newest patch and
+      # should never trigger it; a reused, older Node can.
+      NODE_SECURITY=""
+      if printf '%s\n' "$OPENCLAW_VER_RAW" | grep -q "SECURITY WARNING"; then
+        NODE_SECURITY="warn"
+        echo "[!] $(printf '%s\n' "$OPENCLAW_VER_RAW" | grep -m1 'SECURITY WARNING' || true)"
+      fi
+
+      # ---- Gateway runtime: node or bun --------------------------------------
+      # auto: Bun only if a usable one was ALREADY present -- "use what is
+      #       there" -- so a fresh cloud image (no JS runtime at all) stays on
+      #       Node, OpenClaw's primary and recommended runtime.
+      # bun:  an admitted existing Bun, otherwise OpenClaw's pinned Bun fork.
+      # node: never use Bun.
+      OPENCLAW_PKG="$(npm root -g 2>/dev/null || true)/openclaw"
+      [ -f "$OPENCLAW_PKG/openclaw.mjs" ] || fail "cannot find the installed OpenClaw package (looked in ${OPENCLAW_PKG})"
+
+      # Ask OpenClaw itself whether it accepts a runtime, using a real command
+      # -- --version and a few others are deliberately exempt from its runtime
+      # checks, so they prove nothing. `config file` only prints the config
+      # path: verified side-effect free against a throwaway state dir, exit 0
+      # for an accepted runtime and 1 for a rejected one. This reads
+      # OpenClaw's live rule instead of copying a version number that would
+      # go stale at its next release.
+      openclaw_admits_bun() {
+        local t rc=0
+        t="$(mktemp -d)"
+        OPENCLAW_STATE_DIR="$t/state" OPENCLAW_CONFIG_PATH="$t/openclaw.json" \
+          timeout 60 "$1" --no-install "$OPENCLAW_PKG/openclaw.mjs" config file >"$t/out" 2>&1 || rc=$?
+        [ "$rc" -eq 0 ] || sed 's/^/    /' "$t/out" | head -6
+        rm -rf "$t"
+        return "$rc"
+      }
+
+      # Install OpenClaw's pinned Bun fork exactly the way OpenClaw's own
+      # installer does (stage_bun in install.sh): read the pin that ships
+      # INSIDE the OpenClaw package just installed, download that release,
+      # check the archive's SHA-256, extract only the pinned entry (never
+      # archive-controlled paths), check the binary's SHA-256, and only then
+      # run it. The fork is what upstream installs for --runtime bun; stock
+      # Bun is supported only while it is the newest stable release, so a
+      # stock install would break at the next Bun release, and per OpenClaw's
+      # docs only the fork carries the full eMudhra TLS fix.
+      install_openclaw_bun_fork() {
+        local pin="$OPENCLAW_PKG/scripts/lib/openclaw-bun.json" plat meta work
+        [ -f "$pin" ] || fail "this OpenClaw release ships no Bun fork pin (scripts/lib/openclaw-bun.json); re-run with --runtime node."
+        case "$(uname -m)" in
+          x86_64|amd64) plat=linux-x64 ;;
+          aarch64|arm64) plat=linux-arm64 ;;
+          *) fail "OpenClaw publishes no Bun fork for $(uname -m); re-run with --runtime node." ;;
+        esac
+        # Every field is checked against a strict character set before it is
+        # used in a URL, a file name, or an unzip entry.
+        meta="$(node -e '
+          const [pinFile, plat] = process.argv.slice(1);
+          const p = JSON.parse(require("fs").readFileSync(pinFile, "utf8"));
+          const a = (p.artifacts || {})[plat] || {};
+          const f = [p.tag, a.asset, a.sha256, a.executable, a.executableSha256];
+          if (f.some((v) => typeof v !== "string" || !/^[A-Za-z0-9._+\/-]+$/.test(v))) process.exit(1);
+          console.log(f.join(" "));
+        ' "$pin" "$plat" 2>/dev/null || true)"
+        [ -n "$meta" ] || fail "could not read a ${plat} entry from the Bun fork pin; re-run with --runtime node."
+        # shellcheck disable=SC2086 # fields are validated above: no spaces or glob characters
+        set -- $meta
+        echo "[*] Installing OpenClaw's pinned Bun fork ($1)..."
+        work="$(mktemp -d /tmp/openclaw-bun.XXXXXX)"
+        curl -fsSL --retry 3 -o "$work/bun.zip" "https://github.com/openclaw/bun/releases/download/$1/$2" \
+          || { rm -rf "$work"; fail "could not download the OpenClaw Bun fork ($1/$2) from github.com"; }
+        [ "$(sha256sum "$work/bun.zip" | cut -d' ' -f1)" = "$3" ] \
+          || { rm -rf "$work"; fail "Bun fork archive checksum mismatch; nothing was executed."; }
+        unzip -p "$work/bun.zip" "$4" > "$work/bun" \
+          || { rm -rf "$work"; fail "the Bun fork archive does not contain $4"; }
+        [ "$(sha256sum "$work/bun" | cut -d' ' -f1)" = "$5" ] \
+          || { rm -rf "$work"; fail "Bun fork executable checksum mismatch; nothing was executed."; }
+        # Own directory, linked into /usr/local/bin: /usr/local/bin/bun is one
+        # of the fixed places OpenClaw looks for Bun, so it is found from any
+        # shell or service. The summary still pins this exact path with
+        # --runtime-path, so an older Bun elsewhere can never be picked.
+        install -d -m 755 /opt/openclaw-bun/bin
+        install -m 755 "$work/bun" /opt/openclaw-bun/bin/bun
+        rm -rf "$work"
+        ln -sfn /opt/openclaw-bun/bin/bun /usr/local/bin/bun \
+          || fail "could not link /usr/local/bin/bun"
+        echo "[*] Verified OpenClaw Bun fork $(/opt/openclaw-bun/bin/bun --version 2>/dev/null) (checksums match the pin)."
+      }
+
+      GATEWAY_RUNTIME="node"
+      BUN_BIN=""
+      if [ "$RUNTIME_POLICY" != "node" ]; then
+        if [ -n "$EXISTING_BUN" ]; then
+          if openclaw_admits_bun "$EXISTING_BUN"; then
+            BUN_BIN="$EXISTING_BUN"
+            echo "[*] OpenClaw accepts the Bun at ${BUN_BIN}."
+          else
+            echo "[*] OpenClaw rejects the Bun at ${EXISTING_BUN} (above); not using it."
+          fi
+        fi
+        if [ "$RUNTIME_POLICY" = "bun" ] && [ -z "$BUN_BIN" ]; then
+          install_openclaw_bun_fork
+          BUN_BIN=/usr/local/bin/bun
+          probe_runtime "$BUN_BIN" \
+            || fail "the OpenClaw Bun fork failed the runtime capability probe (above); re-run with --runtime node."
+          openclaw_admits_bun "$BUN_BIN" \
+            || fail "OpenClaw rejected its own pinned Bun fork (above); re-run with --runtime node."
+        fi
+        if [ -n "$BUN_BIN" ]; then
+          GATEWAY_RUNTIME="bun"
+        fi
+      fi
+      echo "[*] Gateway runtime: ${GATEWAY_RUNTIME}${BUN_BIN:+ (${BUN_BIN})} (policy: ${RUNTIME_POLICY})"
+
       # The gateway runs as a systemd USER service. Without lingering it does
       # not start at boot and is killed when the user's last session exits —
       # the classic "worked when I was SSH'd in, dead by morning" failure.
@@ -1419,7 +1554,10 @@ write_files:
       # gateway= is read back by the host to decide whether the onboarding
       # instructions need --daemon-runtime bun. Kept short: this line is
       # printed verbatim in the host summary.
-      printf 'node=%s openclaw=%s gateway=%s\n' "$NODE_VER" "$OPENCLAW_VER" "$GATEWAY_RUNTIME" > /var/log/openclaw-install.ok
+      # bun= carries the exact path the summary pins with --runtime-path;
+      # nodesec=warn means OpenClaw flagged Node's security patch level.
+      printf 'node=%s openclaw=%s gateway=%s%s%s\n' "$NODE_VER" "$OPENCLAW_VER" "$GATEWAY_RUNTIME" \
+        "${BUN_BIN:+ bun=$BUN_BIN}" "${NODE_SECURITY:+ nodesec=$NODE_SECURITY}" > /var/log/openclaw-install.ok
       echo "[*] Provisioning complete."
 YAMLEOF
 
@@ -1633,6 +1771,13 @@ case "$INSTALL_STATUS" in
   *gateway=node*) GATEWAY_RUNTIME="node" ;;
   *) if [[ "$RUNTIME_POLICY" == "bun" ]]; then GATEWAY_RUNTIME="bun"; else GATEWAY_RUNTIME="node"; fi ;;
 esac
+# The exact Bun the guest chose, pinned in the instructions with
+# --runtime-path. Strict character class, again because it comes from the VM;
+# the default is where the guest installs OpenClaw's Bun fork.
+GATEWAY_BUN_PATH="/usr/local/bin/bun"
+if [[ "$INSTALL_STATUS" =~ (^|[[:space:]])bun=(/[A-Za-z0-9._/-]+)([[:space:]]|$) ]]; then
+  GATEWAY_BUN_PATH="${BASH_REMATCH[2]}"
+fi
 
 echo
 echo "=================================================="
@@ -1647,16 +1792,27 @@ echo " Runtime       : ${RUNTIME_POLICY} (requested; Node ${NODE_MAJOR}.x if non
 echo " OpenClaw      : ${OPENCLAW_VERSION} (requested)"
 echo " Log file      : ${LOG_FILE}"
 [[ -n "${VM_IP}" ]] && echo " VM IP         : ${VM_IP}"
+# The bun= path and nodesec= flag are shown in their own places below; drop
+# them here so the status line stays readable within 80 columns.
+STATUS_SHOWN="$(printf '%s' "$INSTALL_STATUS" | sed -E 's/[[:space:]](bun|nodesec)=[^[:space:]]*//g')"
 if [[ "$INSTALL_OK" -eq 1 ]]; then
-  echo " Provisioning  : ${GREEN}OK${RESET} (${INSTALL_STATUS})"
+  echo " Provisioning  : ${GREEN}OK${RESET} (${STATUS_SHOWN})"
 elif [[ -n "$INSTALL_STATUS" ]]; then
-  echo " Provisioning  : ${RED}FAILED${RESET} (got as far as: ${INSTALL_STATUS})"
+  echo " Provisioning  : ${RED}FAILED${RESET} (got as far as: ${STATUS_SHOWN})"
 else
   echo " Provisioning  : ${YELLOW}UNCONFIRMED${RESET} (may still be running)"
 fi
 echo " Console login : ${VM_USER} / ${RANDOM_PASSWORD}  (change on first login)"
 echo "=================================================="
 echo
+if [[ "$INSTALL_STATUS" == *nodesec=warn* ]]; then
+  echo "${YELLOW}SECURITY${RESET} — OpenClaw reports this VM's Node.js is below its recommended"
+  echo "  security patch level (the October 2026 eMudhra compromised-key incident)."
+  echo "  It happens when an older Node already on the image was reused instead"
+  echo "  of installed. Upgrade that Node, then: openclaw gateway restart"
+  echo "  Details: /var/log/openclaw-provision.log inside the VM."
+  echo
+fi
 
 if [[ "$INSTALL_OK" -ne 1 ]]; then
   echo "${YELLOW}Provisioning was not confirmed.${RESET} The VM is left running so you can"
@@ -1693,11 +1849,13 @@ echo "  2) Run onboarding with the pre-generated gateway token. The wizard"
 echo "     will ask how to authenticate — paste an API key, or sign in to"
 echo "     a subscription (ChatGPT, Copilot, Qwen, and others are supported):"
 if [[ "$GATEWAY_RUNTIME" == "bun" ]]; then
-  echo "       openclaw onboard --install-daemon --daemon-runtime bun \\"
+  echo "       openclaw onboard --skip-daemon --daemon-runtime bun \\"
   echo "         --gateway-token \"\$(cat ~/.openclaw/gateway-token)\""
+  echo "       openclaw gateway install --runtime bun \\"
+  echo "         --runtime-path ${GATEWAY_BUN_PATH} --force"
   echo
-  echo "     --daemon-runtime bun hosts the gateway service on Bun. The openclaw"
-  echo "     command itself still runs on Node, which OpenClaw requires."
+  echo "     The second command installs the gateway service on this exact Bun,"
+  echo "     so updates and doctor keep it. The openclaw command runs on Node."
 else
   echo "       openclaw onboard --install-daemon \\"
   echo "         --gateway-token \"\$(cat ~/.openclaw/gateway-token)\""
