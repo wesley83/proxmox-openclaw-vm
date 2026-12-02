@@ -16,7 +16,7 @@
 # Every defensive construct carried over from that script is load-bearing —
 # see its git history before "simplifying" any of it.
 #
-# Version: v1.7.0
+# Version: v1.7.1
 # -----------------------------------------------------------------------------
 set -euo pipefail
 
@@ -46,7 +46,7 @@ DEBUG() { [[ "$DEBUG" -eq 1 ]] || return 0; echo "${CYAN}[DEBUG]${RESET} $*"; }
 ############################################
 # Banner
 ############################################
-SCRIPT_VERSION="v1.7.0"
+SCRIPT_VERSION="v1.7.1"
 REPO_URL="https://github.com/openclaw/openclaw"
 
 # %s form rather than putting variables in the format string: harmless today
@@ -1275,6 +1275,16 @@ write_files:
         rm -f /tmp/nodesource_setup.sh
         DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs \
           || fail "apt-get install nodejs failed"
+        # NodeSource's setup script exits 0 even when it could not reach its
+        # repo (nodesource/distributions#1968, open as of 2026-12). apt then
+        # quietly installs Ubuntu's own nodejs instead -- Node 18 on noble,
+        # which fails the probe below with a message that blames --node.
+        # Both packages install /usr/bin/node, so check that one directly.
+        NS_NODE_VER="$(/usr/bin/node -v 2>/dev/null || true)"
+        NS_NODE_MAJOR="${NS_NODE_VER#v}"
+        NS_NODE_MAJOR="${NS_NODE_MAJOR%%.*}"
+        [ "$NS_NODE_MAJOR" = "$NODE_MAJOR" ] \
+          || fail "apt installed Node ${NS_NODE_VER:-(none)} instead of NodeSource's ${NODE_MAJOR}.x: the NodeSource repo was not set up, although its setup script reported success. Check that this VM can reach deb.nodesource.com."
         NODE_SOURCE="installed"
       fi
 
@@ -1550,6 +1560,26 @@ write_files:
       [ "$DIR_STAT" = "$VM_USER 700" ] \
         || fail "~/.openclaw has wrong ownership/mode (got '${DIR_STAT}', want '${VM_USER} 700')"
       echo "[*] Gateway token written to ${TOKEN_FILE} (${VM_USER}, 600)"
+
+      # Freeze cloud-init now that setup has succeeded. Proxmox derives the
+      # NoCloud instance-id from a hash of the user-data AND the network
+      # settings (qemu-server Cloudinit.pm; Proxmox bug 1739, open), so a later
+      # IP/DNS change in the Cloud-Init tab makes the next boot look like a
+      # brand-new instance -- and every per-instance module re-runs: chpasswd
+      # puts the original console password back (expired), runcmd re-runs this
+      # script (reinstalling the OpenClaw version from creation day), and new
+      # SSH host keys are generated. With manual_cache_clean, cloud-init trusts
+      # its cached instance instead of re-checking the id (cloudinit/cmd/main.py
+      # and stages.py, 26.2). Cost, documented in the README: later Cloud-Init
+      # tab network changes no longer apply; change networking in the VM.
+      # Written last, so a setup that failed part-way still retries normally.
+      printf '%s\n' \
+        '# Written by openclaw-vm.sh after a successful setup. Stops cloud-init' \
+        '# from re-running first-boot setup (password reset, reinstall, new SSH' \
+        '# host keys) when Proxmox changes the instance-id. See the README.' \
+        'manual_cache_clean: true' > /etc/cloud/cloud.cfg.d/99-openclaw-vm-freeze.cfg \
+        || fail "could not write /etc/cloud/cloud.cfg.d/99-openclaw-vm-freeze.cfg"
+      echo "[*] cloud-init frozen: Proxmox Cloud-Init changes won't re-run first-boot setup."
 
       # gateway= is read back by the host to decide whether the onboarding
       # instructions need --daemon-runtime bun. Kept short: this line is

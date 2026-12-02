@@ -5,6 +5,82 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Version numbers track `SCRIPT_VERSION` in `openclaw-vm.sh`.
 
+## [1.7.1] - 2026-12-02
+
+Fixes from a review of the public issue trackers of OpenClaw, Proxmox VE and
+NodeSource for anything that affects this script.
+
+### Fixed
+
+- **Changing the VM's network in Proxmox re-ran first-boot setup.** Proxmox
+  computes the cloud-init instance-id from the user-data *and* the network
+  settings (qemu-server `Cloudinit.pm`; [Proxmox bug
+  1739](https://bugzilla.proxmox.com/show_bug.cgi?id=1739), open). Any later
+  IP or DNS change in the Cloud-Init tab therefore made the next boot a "new
+  instance", and cloud-init re-ran every first-boot step: the `openclaw`
+  password went back to the original console password (expired again), the
+  setup script reinstalled the OpenClaw version from creation day, and new SSH
+  host keys were generated. After a successful setup the VM now sets
+  cloud-init's `manual_cache_clean: true`, so cloud-init trusts its cached
+  instance instead of re-checking the id. Trade-off: Cloud-Init tab changes no
+  longer apply after setup; change networking inside the VM (netplan). The
+  setting is written last, so a setup that failed part-way still retries.
+- **A NodeSource outage could install the wrong Node, quietly.** NodeSource's
+  setup script exits 0 even when it cannot reach its repo
+  ([nodesource/distributions#1968](https://github.com/nodesource/distributions/issues/1968),
+  open). `apt-get install nodejs` then installs Ubuntu's own Node — Node 18 on
+  noble, which failed the capability probe with a message blaming `--node`;
+  on a newer Ubuntu a distro Node could even pass and be used. The script now
+  checks that `/usr/bin/node` is the requested major after a NodeSource
+  install and names the real cause if not.
+
+### Documentation
+
+- Troubleshooting for onboarding reporting that the gateway "did not become
+  reachable": on small or busy VMs the first start can outlast onboarding's
+  wait ([openclaw/openclaw#200672](https://github.com/openclaw/openclaw/issues/200672),
+  open), and the gateway usually comes up anyway. OpenClaw 2026.12.1 sizes the
+  gateway heap at 2048 MiB, capped at 75% of RAM (`src/daemon/gateway-heap.ts`),
+  which is why the script recommends at least 4 GB.
+- The ARM note mentions Proxmox's harmless "failed querying supported kvm
+  flags" warning on ARM nodes ([Proxmox bug
+  7981](https://bugzilla.proxmox.com/show_bug.cgi?id=7981), patch pending).
+
+### Reviewed, no change needed
+
+- The `--skip-daemon` Bun onboarding from 1.7.0 matches an open OpenClaw bug:
+  CLI commands fail outright while another process holds the state database
+  for maintenance ([openclaw/openclaw#196718](https://github.com/openclaw/openclaw/issues/196718)).
+- Converted ("release launcher") installs: re-running `gateway install` after
+  `openclaw update` bypasses the launcher
+  ([openclaw/openclaw#204516](https://github.com/openclaw/openclaw/issues/204516)).
+  The script's pinning command runs only at first setup, before any update.
+- `gateway install` ignoring `--port`/`--token` on an installed service
+  ([openclaw/openclaw#202002](https://github.com/openclaw/openclaw/issues/202002)):
+  the script passes `--force`, and `--runtime-path` triggers a refresh anyway.
+- `pvesh get /cluster/nextid` returning an ID whose disk name is still being
+  wiped (Proxmox bug 7369), or the same ID to concurrent callers (Proxmox bug
+  7553): the script never guesses disk names, and its cleanup only ever
+  destroys a VM that its own `qm create` made.
+- Fixed upstream before 2026.12.1, or not applicable to this setup: the
+  systemd "different PID namespace" restart loop
+  ([openclaw/openclaw#188424](https://github.com/openclaw/openclaw/issues/188424)),
+  `npm install -g` targeting another Node's prefix
+  ([openclaw/openclaw#186898](https://github.com/openclaw/openclaw/issues/186898);
+  the VM has a single Node), and the installer's Node floor
+  ([openclaw/openclaw#187519](https://github.com/openclaw/openclaw/issues/187519)).
+
+### Tested
+
+- The cloud-init freeze, against cloud-init 26.2's own code (`Init.fetch()` as
+  `cloudinit/cmd/main.py` calls it) in a sandbox with a NoCloud seed: after the
+  instance-id changes from A to B, an unfrozen VM is treated as a new instance
+  (bug 1739 reproduced); with `manual_cache_clean: true` it is restored from
+  cache, keeps id A, and is not a new instance. Not tested on a real VM boot.
+- The NodeSource check: the requested major passes; Ubuntu's Node 18, a
+  different major, and no Node at all each fail with the new message.
+- shellcheck v0.10.0: still only the 34 SC2317 trap-function notes.
+
 ## [1.7.0] - 2026-12-02
 
 Brings the script up to date with OpenClaw 2026.12.1 (from 2026.9.4, about 36
@@ -1001,6 +1077,7 @@ Scaffolding (storage/snippet detection, cleanup trap, tee logging) is
 derived from `proxmox-bun-vm`, adapted with several defect fixes documented
 in the initial commit.
 
+[1.7.1]: https://github.com/wesley83/proxmox-openclaw-vm/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/wesley83/proxmox-openclaw-vm/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/wesley83/proxmox-openclaw-vm/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/wesley83/proxmox-openclaw-vm/compare/v1.4.6...v1.5.0

@@ -2,7 +2,7 @@
 
 **One command to create an Ubuntu VM on Proxmox VE with [OpenClaw](https://github.com/openclaw/openclaw) installed and ready to set up.**
 
-Created by **Wesley Faulkner** · Current release: [v1.7.0](https://github.com/wesley83/proxmox-openclaw-vm/releases/tag/v1.7.0) · [Changelog](CHANGELOG.md)
+Created by **Wesley Faulkner** · Current release: [v1.7.1](https://github.com/wesley83/proxmox-openclaw-vm/releases/tag/v1.7.1) · [Changelog](CHANGELOG.md)
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/wesley83/proxmox-openclaw-vm/main/openclaw-vm.sh)"
@@ -414,6 +414,18 @@ qm guest exec <VMID> -- tail -n 50 /var/log/openclaw-provision.log
 
 If the message says a runtime failed OpenClaw's capability check, re-run with a different `--node` version, or with `--runtime node`.
 
+If it says apt installed a different Node than NodeSource's, the VM couldn't reach `deb.nodesource.com`. NodeSource's setup script reports success even then ([nodesource/distributions#1968](https://github.com/nodesource/distributions/issues/1968)), so the script checks for it. Fix the VM's network access and run the script again.
+
+### Onboarding says the gateway "did not become reachable"
+
+On a small or busy VM, the gateway's first start can take a few minutes — longer than onboarding waits ([openclaw/openclaw#200672](https://github.com/openclaw/openclaw/issues/200672)). The gateway usually comes up anyway. Wait a minute, then check:
+
+```bash
+openclaw gateway status --require-rpc
+```
+
+Give the VM at least 4 GB of RAM: OpenClaw sizes the gateway's memory from the VM's, and on 2 GB it has very little room.
+
 ### "SECURITY WARNING: Node.js … is below the recommended security patch level"
 
 OpenClaw warns when Node is older than the release that fixes the October 2026 eMudhra certificate problem (24.22.1 on Node 24, or 26.12.1). A fresh VM gets a current Node, so you'd only see this if the script reused an older Node already on the image — the summary tells you when that happened. Upgrade Node, then run `openclaw gateway restart`.
@@ -492,10 +504,11 @@ A 2 GB swap file is added because Ubuntu cloud images have none, which would oth
 
 ### Known limitations
 
-- **ARM (arm64) support is untested.** It follows the Proxmox VE 9.3 documentation (arm64 Ubuntu image, UEFI boot, `virt` machine), but hasn't been run on real ARM hardware yet. Other architectures are refused before anything is downloaded.
+- **ARM (arm64) support is untested.** It follows the Proxmox VE 9.3 documentation (arm64 Ubuntu image, UEFI boot, `virt` machine), but hasn't been run on real ARM hardware yet. Other architectures are refused before anything is downloaded. Separately, Proxmox VE 9.2 on ARM logs a harmless "failed querying supported kvm flags" warning ([Proxmox bug 7981](https://bugzilla.proxmox.com/show_bug.cgi?id=7981), fix pending); it doesn't stop VMs from starting.
 - **No live migration** between hosts with different CPUs, because the VM uses `--cpu host`. Change it with `qm set <VMID> --cpu kvm64`.
 - **Latest-LTS detection can pick a release too early** — before its cloud image exists — which fails with a download error. Pin a release with `--ubuntu <codename>`.
 - **Runtime detection only checks the usual places:** `PATH`, plus `~/.bun/bin` for Bun. A Node installed with nvm, fnm or Volta isn't found.
+- **Proxmox's Cloud-Init tab has no effect after setup.** Once setup succeeds, the VM stops re-running cloud-init's first-boot steps, on purpose. Proxmox gives a VM a new cloud-init identity whenever its IP or DNS settings change ([Proxmox bug 1739](https://bugzilla.proxmox.com/show_bug.cgi?id=1739)), and without this, the next boot would reset the `openclaw` password to the original console password, reinstall OpenClaw from scratch, and change the SSH host keys. To give the VM a static IP, change it inside the VM: edit `/etc/netplan/50-cloud-init.yaml`, then run `sudo netplan apply`.
 - **Nothing is removed after a successful run**, and `qm destroy` doesn't delete the VM's snippet file. Clean up with the commands in [Everyday commands](#everyday-commands).
 
 ### Design notes
@@ -509,6 +522,7 @@ For anyone changing the script — these look odd but matter:
 - **Runtimes are checked by what they can do, not by version number.** OpenClaw's Node requirements change between releases, so the script tests the runtime's SQLite support directly, before the large OpenClaw download.
 - **A Bun is only used if OpenClaw itself accepts it.** OpenClaw's rule for which Bun it accepts changes between releases, so the script asks the installed OpenClaw (with `openclaw config file`, which has no side effects) instead of copying a version number.
 - **OpenClaw's Bun build is installed exactly the way OpenClaw's own installer does it**: the expected checksums come from inside the OpenClaw package just installed, and the archive and the binary are both checked before anything runs. The summary then pins the gateway to that exact Bun, so a different Bun elsewhere on the system can't be picked up.
+- **cloud-init is frozen after a successful setup** (`manual_cache_clean: true` in `/etc/cloud/cloud.cfg.d/99-openclaw-vm-freeze.cfg`). Proxmox computes the instance-id from the user-data *and* the network settings, so a Cloud-Init tab edit would otherwise make the next boot a "new instance" and re-run every first-boot step. The file is written last, so a setup that failed part-way still retries normally.
 - **On ARM, the cloud-init drive is `scsi1`, not `ide2`.** ARM's `virt` machine has no IDE controller, so a VM with an `ide2` drive would not start. x86 keeps `ide2`, the layout that was tested.
 - **`cmake` and other build tools are preinstalled** so native modules can still build if no prebuilt binary matches.
 - **Lingering** keeps the gateway running with nobody logged in.
